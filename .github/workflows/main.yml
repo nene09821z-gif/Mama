@@ -1,4 +1,4 @@
-name: ViLa Chess Native — build APK
+name: ViLa Chess Native — build APK (debug + release)
 
 on:
   push:
@@ -15,12 +15,13 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # ───────────────────────── Chuẩn bị mã nguồn ─────────────────────────
       - name: Find latest zip and prepare build directory
         id: source
         run: |
@@ -44,20 +45,23 @@ jobs:
               exit 1
             fi
 
-            echo "build_dir=$GRADLE_ROOT"            >> "$GITHUB_OUTPUT"
-            echo "zip_name=$(basename "$LATEST")"    >> "$GITHUB_OUTPUT"
+            ZIP_NAME=$(basename "$LATEST")
             echo "✅ Build dir: $GRADLE_ROOT"
           else
             echo "📂 No zip found — building from repo root"
-            echo "build_dir=$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
-            echo "zip_name=repo-root"          >> "$GITHUB_OUTPUT"
+            GRADLE_ROOT="$GITHUB_WORKSPACE"
+            ZIP_NAME="repo-root"
           fi
+
+          echo "build_dir=$GRADLE_ROOT" >> "$GITHUB_OUTPUT"
+          echo "zip_name=$ZIP_NAME"     >> "$GITHUB_OUTPUT"
+          # BD = thư mục build, dùng chung cho mọi bước sau (đỡ lặp lại biểu thức dài).
+          echo "BD=$GRADLE_ROOT"        >> "$GITHUB_ENV"
 
       - name: Use fixed keystore (Secret hoặc file trong repo) — giữ nguyên SHA-1 cũ
         env:
           KS_B64: ${{ secrets.VILA_KEYSTORE_B64 }}
         run: |
-          BD="${{ steps.source.outputs.build_dir }}"
           mkdir -p "$BD/app"
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > "$BD/app/vila.keystore"
@@ -73,7 +77,7 @@ jobs:
           ANDROID_ID: ${{ secrets.GOOGLE_ANDROID_CLIENT_ID }}
           WEB_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
         run: |
-          F="${{ steps.source.outputs.build_dir }}/app/src/main/res/values/strings.xml"
+          F="$BD/app/src/main/res/values/strings.xml"
           if [ -n "$ANDROID_ID" ]; then
             sed -i "s|\(<string name=\"google_android_client_id\">\)[^<]*|\1$ANDROID_ID|" "$F"
             echo "✅ Đã điền google_android_client_id"
@@ -88,12 +92,13 @@ jobs:
           fi
           grep -E "google_(android|web)_client_id" "$F" | sed 's/[0-9]\{6,\}-[a-z0-9]*/ID_ĐÃ_ẨN/'
 
+      # ───────────────────────── Dữ liệu tải thêm ─────────────────────────
       - name: Download native Stockfish from official release (optional)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          D="${{ steps.source.outputs.build_dir }}/app/src/main/jniLibs/arm64-v8a"
+          D="$BD/app/src/main/jniLibs/arm64-v8a"
           mkdir -p "$D"
           T=$(mktemp -d)
           U=""
@@ -133,7 +138,6 @@ jobs:
         continue-on-error: true
         run: |
           set -uo pipefail
-          BD="${{ steps.source.outputs.build_dir }}"
           OUT="$BD/app/src/main/assets/openings.tsv"
           mkdir -p "$(dirname "$OUT")"
           TMP=$(mktemp -d)
@@ -158,18 +162,53 @@ jobs:
             echo "⚠️ Opening book chưa đủ ($N dòng, lỗi tải=$FAILED) — app dùng bộ khai cuộc rút gọn dự phòng"
           fi
 
-      - name: Generate puzzles.db + khóa học chiến thuật từ Lichess (300.000 câu đủ chủ đề, dễ → khó) — nếu chưa có
+      # puzzles.db + LessonLichessData.kt: tạo 1 lần rồi lưu cache (khoá theo script + số câu),
+      # các lần build sau khôi phục trong vài giây thay vì tải/xử lý lại dữ liệu Lichess.
+      - name: Puzzles — kiểm tra bản có sẵn & khoá cache
+        id: pz
+        run: |
+          if [ -s "$BD/app/src/main/assets/puzzles.db" ]; then
+            echo "have=1" >> "$GITHUB_OUTPUT"
+            echo "✅ puzzles.db có sẵn trong mã nguồn"
+          else
+            echo "have=0" >> "$GITHUB_OUTPUT"
+          fi
+          H=$(sha256sum "$BD/scripts/generate_puzzles.py" 2>/dev/null | cut -c1-12 || true)
+          echo "key=puzzles-300000-${H:-none}" >> "$GITHUB_OUTPUT"
+
+      - name: Puzzles — khôi phục từ cache
+        id: pz_cache
+        if: steps.pz.outputs.have != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.BD }}/app/src/main/assets/puzzles.db
+            ${{ env.BD }}/app/src/main/java/com/vila/chess/game/LessonLichessData.kt
+          key: ${{ steps.pz.outputs.key }}
+
+      - name: Generate puzzles.db + khóa học chiến thuật từ Lichess (300.000 câu đủ chủ đề, dễ → khó)
+        id: pz_gen
+        if: steps.pz.outputs.have != '1' && steps.pz_cache.outputs.cache-hit != 'true'
         continue-on-error: true
         run: |
-          BD="${{ steps.source.outputs.build_dir }}"
-          if [ -s "$BD/app/src/main/assets/puzzles.db" ]; then echo "✅ puzzles.db có sẵn"; exit 0; fi
           pip install --quiet zstandard || true
           python3 "$BD/scripts/generate_puzzles.py" \
             --out "$BD/app/src/main/assets/puzzles.db" \
             --lessons-out "$BD/app/src/main/java/com/vila/chess/game/LessonLichessData.kt" \
             --count 300000 \
             || echo "⚠️ Không tạo được puzzles.db — app dùng bộ câu đố dự phòng"
+          if [ -s "$BD/app/src/main/assets/puzzles.db" ]; then echo "made=1" >> "$GITHUB_OUTPUT"; fi
 
+      - name: Puzzles — lưu cache
+        if: steps.pz_gen.outputs.made == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.BD }}/app/src/main/assets/puzzles.db
+            ${{ env.BD }}/app/src/main/java/com/vila/chess/game/LessonLichessData.kt
+          key: ${{ steps.pz.outputs.key }}
+
+      # ───────────────────────── Công cụ build ─────────────────────────
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
@@ -186,11 +225,32 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      # ───────────────────────── Build ─────────────────────────
+      # Debug + Release trong MỘT lần chạy Gradle (cấu hình/KSP/biên dịch Kotlin dùng chung).
+      # Cả hai cùng ký bằng app/vila.keystore nên SHA-1 giống nhau và cài đè lên nhau được.
+      - name: Build debug + release APK
+        working-directory: ${{ env.BD }}
+        run: gradle :app:assembleDebug :app:assembleRelease --no-daemon --build-cache --stacktrace
+
+      - name: Verify APKs are non-empty
+        run: |
+          OK=1
+          for V in debug release; do
+            APK="$BD/app/build/outputs/apk/$V/app-$V.apk"
+            if [ -s "$APK" ]; then
+              echo "✅ $V APK OK — $(du -sh "$APK" | cut -f1)"
+            else
+              echo "❌ $V APK missing or empty"; OK=0
+            fi
+          done
+          [ "$OK" -eq 1 ]
+
+      # Unit test chạy sau build: APK luôn có, kể cả khi test lỗi (job vẫn bị báo đỏ ở bước cuối).
       - name: Unit tests
         id: tests
         continue-on-error: true
-        working-directory: ${{ steps.source.outputs.build_dir }}
-        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
+        working-directory: ${{ env.BD }}
+        run: gradle :app:testDebugUnitTest --no-daemon --build-cache --stacktrace
 
       - name: Show failed tests in run summary
         if: always() && steps.tests.outcome == 'failure'
@@ -199,44 +259,42 @@ jobs:
             echo "### ❌ Unit tests failed"
             echo "Source: **${{ steps.source.outputs.zip_name }}**"
             echo '```'
-            find "${{ steps.source.outputs.build_dir }}/app/build/test-results" \
+            find "$BD/app/build/test-results" \
               -name "*.xml" 2>/dev/null \
               | xargs grep -rhE '<testcase|<failure' 2>/dev/null \
               | grep -B1 '<failure' | cut -c1-400 | head -60 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Build debug APK
-        working-directory: ${{ steps.source.outputs.build_dir }}
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
-
-      - name: Verify APK is non-empty
-        run: |
-          APK="${{ steps.source.outputs.build_dir }}/app/build/outputs/apk/debug/app-debug.apk"
-          if [ -s "$APK" ]; then
-            echo "✅ APK OK — $(du -sh "$APK" | cut -f1)"
-          else
-            echo "❌ APK missing or empty"
-            exit 1
-          fi
-
       - name: Show APK signing fingerprints (SHA-1 / Facebook key hash)
         if: always()
         run: |
-          APK="${{ steps.source.outputs.build_dir }}/app/build/outputs/apk/debug/app-debug.apk"
+          DBG="$BD/app/build/outputs/apk/debug/app-debug.apk"
+          REL="$BD/app/build/outputs/apk/release/app-release.apk"
+          APK="$REL"; [ -s "$APK" ] || APK="$DBG"
           if [ ! -s "$APK" ]; then echo "APK chưa có"; exit 0; fi
           AS=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          SHA1=$("$AS" verify --print-certs "$APK" | grep -i "SHA-1 digest" | head -1 | awk '{print $NF}')
+          sha1_of() { "$AS" verify --print-certs "$1" | grep -i "SHA-1 digest" | head -1 | awk '{print $NF}'; }
+          SHA1=$(sha1_of "$APK")
           SHA1C=$(echo "$SHA1" | sed 's/../&:/g; s/:$//' | tr a-f A-F)
           FBHASH=$(echo "$SHA1" | xxd -r -p | base64)
-          if [ -f "${{ steps.source.outputs.build_dir }}/app/vila.keystore" ]; then
+          if [ -f "$BD/app/vila.keystore" ]; then
             NOTE="✅ APK được ký bằng app/vila.keystore (cố định)"
           else
             NOTE="⚠️ Không thấy app/vila.keystore: APK ký bằng khoá debug ngẫu nhiên, SHA-1 sẽ đổi mỗi lần build"
           fi
+          SAME=""
+          if [ -s "$DBG" ] && [ -s "$REL" ]; then
+            if [ "$(sha1_of "$DBG")" = "$(sha1_of "$REL")" ]; then
+              SAME="✅ Debug và Release cùng chữ ký (cài đè lên nhau được)"
+            else
+              SAME="⚠️ Debug và Release KHÁC chữ ký — phải gỡ bản này mới cài được bản kia"
+            fi
+          fi
           {
             echo "## 🔑 Chữ ký APK"
             echo "$NOTE"
+            [ -n "$SAME" ] && echo "" && echo "$SAME"
             echo ""
             echo "**SHA-1 (dán vào Google Cloud, client Android):**"
             echo '```'
@@ -247,32 +305,56 @@ jobs:
             echo "$FBHASH"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "$NOTE"; echo "SHA-1: $SHA1C"; echo "FB key hash: $FBHASH"
+          echo "$NOTE"; [ -n "$SAME" ] && echo "$SAME"; echo "SHA-1: $SHA1C"; echo "FB key hash: $FBHASH"
 
+      # ───────────────────────── Artifact ─────────────────────────
+      # APK vốn đã nén sẵn => compression-level 0 để tải lên nhanh hơn.
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: vila-chess-${{ steps.source.outputs.zip_name }}-debug
-          path: ${{ steps.source.outputs.build_dir }}/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.BD }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: vila-chess-${{ steps.source.outputs.zip_name }}-release
+          path: ${{ env.BD }}/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          compression-level: 0
+
+      # mapping.txt của R8: cần để đọc ngược stack trace của bản release/debug đã thu nhỏ code.
+      - name: Upload R8 mapping
+        uses: actions/upload-artifact@v4
+        with:
+          name: r8-mapping-${{ steps.source.outputs.zip_name }}
+          path: |
+            ${{ env.BD }}/app/build/outputs/mapping/release/mapping.txt
+            ${{ env.BD }}/app/build/outputs/mapping/debug/mapping.txt
+          if-no-files-found: ignore
 
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-report-${{ steps.source.outputs.zip_name }}
-          path: ${{ steps.source.outputs.build_dir }}/app/build/reports/tests/testDebugUnitTest
+          path: ${{ env.BD }}/app/build/reports/tests/testDebugUnitTest
           if-no-files-found: ignore
 
       - name: Build summary
         if: always()
         run: |
+          size() { [ -s "$1" ] && du -h "$1" | cut -f1 || echo "—"; }
           {
             echo "## 🏗️ Build Summary"
             echo "| | |"
             echo "|---|---|"
-            echo "| **Source zip** | \`${{ steps.source.outputs.zip_name }}\` |"
-            echo "| **Tests**      | ${{ steps.tests.outcome }} |"
+            echo "| **Source zip**  | \`${{ steps.source.outputs.zip_name }}\` |"
+            echo "| **Tests**       | ${{ steps.tests.outcome }} |"
+            echo "| **Debug APK**   | $(size "$BD/app/build/outputs/apk/debug/app-debug.apk") |"
+            echo "| **Release APK** | $(size "$BD/app/build/outputs/apk/release/app-release.apk") |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fail job if unit tests failed
@@ -280,4 +362,3 @@ jobs:
         run: |
           echo "❌ Unit tests failed — xem run summary."
           exit 1
-          
